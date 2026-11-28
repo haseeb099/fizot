@@ -197,6 +197,7 @@ function buildHandlers(): Record<string, (ctx: RouteContext) => Promise<void>> {
         teamId?: string;
         teamName?: string;
         requestId?: string;
+        stagingRunId?: string;
       };
       if (body.plan !== "home" && body.plan !== "team") {
         send(ctx.res, 400, { error: "unknown_plan" });
@@ -213,6 +214,7 @@ function buildHandlers(): Record<string, (ctx: RouteContext) => Promise<void>> {
         teamId: body.teamId ?? (body.plan === "team" ? `team-${randomUUID()}` : undefined),
         teamName: body.teamName ?? (body.plan === "team" ? "Team" : undefined),
         requestId: body.requestId,
+        stagingRunId: body.stagingRunId,
       });
       await ctx.tenant.upsertMembership(ctx.session!.account.id, record.id, "owner");
       await ctx.credit.ensureAccount(record.id, 0);
@@ -729,7 +731,17 @@ export function createAdminHandler(deps: AdminHandlerDeps): (req: IncomingMessag
       await (entry.handler as (c: RouteContext) => Promise<void>)(ctx);
     } catch (error) {
       console.error(safeLogLine("admin-error", { message: error instanceof Error ? error.message : String(error) }));
-      send(res, statusOf(error), { error: error instanceof Error ? error.message : "error" });
+      const payload: Record<string, unknown> = {
+        error: error instanceof Error ? error.message : "error",
+      };
+      // Surface reserved disposable app names on provision failure so staging can track cleanup.
+      if (error && typeof error === "object" && "appName" in error) {
+        const appName = (error as { appName?: unknown }).appName;
+        if (typeof appName === "string" && appName.startsWith("fizot-cm-") && appName.length > "fizot-cm-".length) {
+          payload.appName = appName;
+        }
+      }
+      send(res, statusOf(error), payload);
     }
   };
 }

@@ -6,6 +6,16 @@ Notion assigns the CL number. This file uses those ids. The pin entry was first 
 
 Patch titles in `docs/PATCH_REGISTRY.md` are PATCH-n. Notion's auto-increment PR column differs: PATCH-1 is Notion PR 10, PATCH-2 is PR 11, PATCH-3 is PR 12, PATCH-4 is PR 13, PATCH-5 is PR 14, PATCH-6 is PR 15, PATCH-7 is PR 16, PATCH-8 is PR 17, PATCH-9 is PR 18, PATCH-10 is PR 19, PATCH-11 is PR 20, PATCH-12 is PR 21, PATCH-13 is PR 22, PATCH-14 is PR 23, PATCH-15 is PR 24, PATCH-16 is PR 25, PATCH-17 is PR 26, PATCH-18 is PR 27, PATCH-19 is PR 28, PATCH-20 is PR 29, PATCH-21 is PR 30, PATCH-22 is PR 31, PATCH-23 is PR 32, PATCH-24 is PR 33, PATCH-25 is PR 34, PATCH-26 is PR 35, PATCH-27 is PR 36, PATCH-28 is PR 37, PATCH-29 is PR 38, PATCH-30 is PR 39, PATCH-31 is PR 40, PATCH-32 is PR 41.
 
+## CL-66 Fly staging run-scoped cleanup, preflight, concurrency (P4.7 / FZ-30)
+
+- Why we changed it: Roundtrip leftover cleanup used `FLY_STAGING_MAX_AGE_MS=0`, which could destroy every `fizot-cm-*` app in the org, including another run’s resources. Mid-provision Fly failures could leave untracked apps; destroy could report success without re-checking.
+- How it works: `staging-safety.ts` owns run manifests with `ownershipId`, preflight fail-closed, run-scoped destroy + post-destroy Fly re-query, and hard-refuses age cleanup with maxAge 0 (no escape hatch). Admin create returns reserved `appName` on provision failure and sets `FIZOT_STAGING_RUN_ID` after `createApp`. Workflows gain org concurrency (`cancel-in-progress: false`), read-only preflight, and `always()` run-scoped cleanup. Isolation acceptance requires probe PASS, cleanup ok, and `verifiedAbsent`.
+- Why it is necessary: First live SE-I run must not race or wipe sibling staging apps; failed or unverified cleanup must not look like acceptance.
+- Impact: No production deploy. No live Fly run in this change. SE-I remains planned.
+- Rollback? Revert the CL-66 commit(s) on `fz-30-p47-staging-safety`.
+- Files / Patch IDs: PATCH-57.
+- Related tasks: FZ-30 (P4.7). P4.7 / G4 still incomplete.
+
 ## CL-65 Fly staging isolation acceptance harness (P4.7 SE-I / FZ-30)
 
 - Why we changed it: SE-I needed a safe, repeatable two-tenant staging harness for TC28/TC52/TC54/TC59 without treating timeouts as policy refusals or assuming `fizot-net-*` names prove isolation.

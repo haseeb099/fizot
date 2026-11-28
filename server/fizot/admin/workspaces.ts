@@ -41,6 +41,8 @@ export type CreateWorkspaceInput = {
   teamName?: string;
   /** Idempotent create key — same requestId never makes a second Fly app. */
   requestId?: string;
+  /** Staging run ownership id written to Fly secrets ASAP after createApp (cleanup marker). */
+  stagingRunId?: string;
 };
 
 /** Surface undici/node fetch cause (code, hostname) — "fetch failed" alone is useless. */
@@ -126,10 +128,19 @@ export function createAdminServices(config: AdminConfig) {
     await config.store.create(stub);
     await config.store.transition(id, "creating", "provision_start", now);
 
+    let flyAppClaimed = false;
     try {
       const priorApp = await config.fly.getApp(appName);
       if (!priorApp) {
         await config.fly.createApp({ appName, org: config.flyOrg, network });
+      }
+      flyAppClaimed = true;
+      // Ownership marker as soon as the Fly app exists so partial failures stay attributable.
+      if (input.stagingRunId?.trim()) {
+        await config.fly.setSecrets({
+          appName,
+          secrets: { FIZOT_STAGING_RUN_ID: input.stagingRunId.trim() },
+        }).catch(() => undefined);
       }
       // Machines API apps have no public IP until allocated; without this, *.fly.dev fetch fails.
       await config.fly.allocateIps(appName).catch(() => undefined);
@@ -148,6 +159,9 @@ export function createAdminServices(config: AdminConfig) {
         secrets: {
           OMB_CLOUD_ADMIN_URL: config.adminUrl,
           OMB_CLOUD_BOOTSTRAP_SECRET: bootstrapSecret,
+          ...(input.stagingRunId?.trim()
+            ? { FIZOT_STAGING_RUN_ID: input.stagingRunId.trim() }
+            : {}),
         },
       });
       const env: Record<string, string> = {
@@ -187,8 +201,22 @@ export function createAdminServices(config: AdminConfig) {
       return config.store.transition(id, "ready", "provision_complete", now);
     } catch (error) {
       await config.store.transition(id, "failed", `provision_error:${error instanceof Error ? error.message : String(error)}`, now).catch(() => undefined);
-      throw error;
+      // Always attach the reserved appName once provision started so staging can track cleanup
+      // even when a later Fly API call fails after createApp.
+      const base = error instanceof Error ? error : new Error(String(error));
+      throw Object.assign(base, {
+        status: statusOfUnknown(error) || 502,
+        appName,
+        flyAppClaimed,
+      });
     }
+  }
+
+  function statusOfUnknown(error: unknown): number | undefined {
+    if (error && typeof error === "object" && "status" in error && typeof (error as { status: unknown }).status === "number") {
+      return (error as { status: number }).status;
+    }
+    return undefined;
   }
 
   async function signedMachineGet(workspace: WorkspaceRecord, pathAndQuery: string): Promise<Response> {

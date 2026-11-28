@@ -27,10 +27,19 @@ import {
   MAX_PROBE_MACHINE_SECONDS,
   describeFetchError,
 } from "../../server/fizot/admin/index.ts";
+import {
+  appNameFromCreateFailureBody,
+  createEmptyRunManifest,
+  recordCreatedApp,
+  resolveRunManifestPath,
+  writeRunManifestFile,
+} from "../../server/fizot/admin/staging-safety.ts";
 
 const ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const ARTIFACTS = path.join(ROOT, "artifacts", "fly-staging");
 mkdirSync(ARTIFACTS, { recursive: true });
+const MANIFEST_PATH = resolveRunManifestPath(process.env, ROOT);
+const WORKFLOW_RUN_ID = process.env.GITHUB_RUN_ID?.trim() || null;
 
 const HEALTH_DEADLINE_MS = 8 * 60_000;
 const EARLY_FAIL_MS = 3 * 60_000;
@@ -81,6 +90,30 @@ if (!image) {
 
 console.log(formatCostProjection(projectDailyCost({})));
 log("cost_projection_printed", { mode: MODE });
+
+let runManifest = createEmptyRunManifest({
+  flyOrg: org,
+  mode: MODE,
+  workflowRunId: WORKFLOW_RUN_ID,
+  ownershipId: WORKFLOW_RUN_ID || `roundtrip-${MODE}-${Date.now().toString(36)}`,
+});
+writeRunManifestFile(MANIFEST_PATH, runManifest);
+
+function persistCreatedApp(name) {
+  if (!name) return;
+  runManifest = recordCreatedApp(runManifest, name);
+  writeRunManifestFile(MANIFEST_PATH, runManifest);
+  log("run_manifest_recorded", { appName: name, appNames: runManifest.appNames });
+}
+
+function noteCreateFailure(body) {
+  const claimed = appNameFromCreateFailureBody(body);
+  if (claimed) persistCreatedApp(claimed);
+}
+
+function createWorkspaceBody(extra) {
+  return JSON.stringify({ ...extra, stagingRunId: runManifest.ownershipId });
+}
 
 const fly = createFlyMachinesClient({ token, org });
 const admin = await createAdminServer({
@@ -328,13 +361,17 @@ try {
     const created = await fetch(`${admin.url}/admin/workspaces`, {
       method: "POST",
       headers: { "content-type": "application/json", ...cookieHeader() },
-      body: JSON.stringify({ plan: "home", ownerEmail: OWNER, requestId: `j8-${Date.now()}` }),
+      body: createWorkspaceBody({ plan: "home", ownerEmail: OWNER, requestId: `j8-${Date.now()}` }),
     });
     const createdBody = await created.json();
-    if (!created.ok) throw new Error(`create failed: ${created.status} ${JSON.stringify(createdBody)}`);
+    if (!created.ok) {
+      noteCreateFailure(createdBody);
+      throw new Error(`create failed: ${created.status} ${JSON.stringify(createdBody)}`);
+    }
     workspaceId = createdBody.workspace.id;
     appName = createdBody.workspace.appName;
     flyMachineId = createdBody.workspace.flyMachineId ?? "";
+    persistCreatedApp(appName);
     report.steps.push(log("create", { status: created.status, workspaceId, appName, flyMachineId }));
 
     const stored = await admin.services.store.get(workspaceId);
@@ -379,20 +416,24 @@ try {
     const wsA = await fetch(`${admin.url}/admin/workspaces`, {
       method: "POST",
       headers: { "content-type": "application/json", ...cookieHeader() },
-      body: JSON.stringify({ plan: "home", ownerEmail: OWNER, requestId: `j8-a-${Date.now()}` }),
+      body: createWorkspaceBody({ plan: "home", ownerEmail: OWNER, requestId: `j8-a-${Date.now()}` }),
     });
     const wsABody = await wsA.json();
-    if (!wsA.ok) throw new Error(`wsA create failed: ${wsA.status}`);
+    if (!wsA.ok) {
+      noteCreateFailure(wsABody);
+      throw new Error(`wsA create failed: ${wsA.status}`);
+    }
     const idA = wsABody.workspace.id;
     appName = wsABody.workspace.appName;
     workspaceId = idA;
+    persistCreatedApp(appName);
     await waitForHealth();
 
     const other = await signIn("other-j8@fizot.test");
     const wsB = await fetch(`${admin.url}/admin/workspaces`, {
       method: "POST",
       headers: { "content-type": "application/json", cookie: other.cookie },
-      body: JSON.stringify({
+      body: createWorkspaceBody({
         plan: "team",
         ownerEmail: "other-j8@fizot.test",
         teamId: `team-j8-${Date.now()}`,
@@ -400,8 +441,12 @@ try {
       }),
     });
     const wsBBody = await wsB.json();
-    if (!wsB.ok) throw new Error(`wsB create failed: ${wsB.status}`);
+    if (!wsB.ok) {
+      noteCreateFailure(wsBBody);
+      throw new Error(`wsB create failed: ${wsB.status}`);
+    }
     const idB = wsBBody.workspace.id;
+    persistCreatedApp(wsBBody.workspace.appName);
     // Invite OWNER as member of B so erase leaves B intact.
     const inv = await fetch(`${admin.url}/admin/workspaces/${idB}/invites`, {
       method: "POST",
@@ -454,6 +499,7 @@ try {
     sessionCookie = other.cookie;
     workspaceId = idB;
     appName = bStill.appName;
+    persistCreatedApp(appName);
     await eraseWorkspaceAndAssert(idB, bStill.appName, other.cookie);
     workspaceId = "";
     appName = "";
@@ -483,7 +529,7 @@ try {
     const created = await fetch(`${admin.url}/admin/workspaces`, {
       method: "POST",
       headers: { "content-type": "application/json", ...cookieHeader() },
-      body: JSON.stringify({
+      body: createWorkspaceBody({
         plan: "team",
         ownerEmail: OWNER,
         teamId: `team-j10-${Date.now().toString(36)}`,
@@ -491,10 +537,14 @@ try {
       }),
     });
     const createdBody = await created.json();
-    if (!created.ok) throw new Error(`create failed: ${created.status} ${JSON.stringify(createdBody)}`);
+    if (!created.ok) {
+      noteCreateFailure(createdBody);
+      throw new Error(`create failed: ${created.status} ${JSON.stringify(createdBody)}`);
+    }
     workspaceId = createdBody.workspace.id;
     appName = createdBody.workspace.appName;
     flyMachineId = createdBody.workspace.flyMachineId ?? "";
+    persistCreatedApp(appName);
     report.steps.push(log("create", {
       status: created.status,
       workspaceId,
@@ -660,13 +710,17 @@ try {
     const created = await fetch(`${admin.url}/admin/workspaces`, {
       method: "POST",
       headers: { "content-type": "application/json", ...cookieHeader() },
-      body: JSON.stringify({ plan: "home", ownerEmail: "staging-roundtrip@fizot.test" }),
+      body: createWorkspaceBody({ plan: "home", ownerEmail: "staging-roundtrip@fizot.test" }),
     });
     const createdBody = await created.json();
-    if (!created.ok) throw new Error(`create failed: ${created.status} ${JSON.stringify(createdBody)}`);
+    if (!created.ok) {
+      noteCreateFailure(createdBody);
+      throw new Error(`create failed: ${created.status} ${JSON.stringify(createdBody)}`);
+    }
     workspaceId = createdBody.workspace.id;
     appName = createdBody.workspace.appName;
     flyMachineId = createdBody.workspace.flyMachineId ?? "";
+    persistCreatedApp(appName);
     report.steps.push(log("create", { status: created.status, workspaceId, appName, flyMachineId }));
 
     const stored = await admin.services.store.get(workspaceId);
