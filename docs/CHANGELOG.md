@@ -8,9 +8,9 @@ Patch titles in `docs/PATCH_REGISTRY.md` are PATCH-n. Notion's auto-increment PR
 
 ## CL-66 Fly staging run-scoped cleanup, preflight, concurrency (P4.7 / FZ-30)
 
-- Why we changed it: Roundtrip leftover cleanup used `FLY_STAGING_MAX_AGE_MS=0`, which could destroy every `fizot-cm-*` app in the org, including another run’s resources.
-- How it works: `staging-safety.ts` owns run manifests, preflight inventory fail-closed, run-scoped destroy selection, and refuses age cleanup with maxAge 0. Workflows gain org concurrency (`cancel-in-progress: false`), a read-only preflight before image build, and `always()` run-scoped cleanup. Scheduled cleanup stays age/24h with the same concurrency group. Isolation acceptance requires probe PASS **and** cleanup ok.
-- Why it is necessary: First live SE-I run must not race or wipe sibling staging apps; failed cleanup must not look like acceptance.
+- Why we changed it: Roundtrip leftover cleanup used `FLY_STAGING_MAX_AGE_MS=0`, which could destroy every `fizot-cm-*` app in the org, including another run’s resources. Mid-provision Fly failures could leave untracked apps; destroy could report success without re-checking.
+- How it works: `staging-safety.ts` owns run manifests with `ownershipId`, preflight fail-closed, run-scoped destroy + post-destroy Fly re-query, and hard-refuses age cleanup with maxAge 0 (no escape hatch). Admin create returns reserved `appName` on provision failure and sets `FIZOT_STAGING_RUN_ID` after `createApp`. Workflows gain org concurrency (`cancel-in-progress: false`), read-only preflight, and `always()` run-scoped cleanup. Isolation acceptance requires probe PASS, cleanup ok, and `verifiedAbsent`.
+- Why it is necessary: First live SE-I run must not race or wipe sibling staging apps; failed or unverified cleanup must not look like acceptance.
 - Impact: No production deploy. No live Fly run in this change. SE-I remains planned.
 - Rollback? Revert the CL-66 commit(s) on `fz-30-p47-staging-safety`.
 - Files / Patch IDs: PATCH-57.

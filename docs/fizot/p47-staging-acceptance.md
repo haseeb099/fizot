@@ -86,15 +86,17 @@ pnpm exec vitest run tests/fizot/sandbox/ tests/fizot/admin/staging-safety.test.
 
 ### Run-scoped cleanup
 
-- Each staging script writes `artifacts/fly-staging/run-manifest.json` as apps are created.
-- Workflow `always()` cleanup uses `FLY_STAGING_CLEANUP_MODE=run-scoped` and destroys **only** names in that manifest (after org + `fizot-cm-*` validation).
+- Each staging script writes `artifacts/fly-staging/run-manifest.json` with a run `ownershipId` as apps are created (or claimed after a mid-provision Fly failure).
+- Admin create attaches the reserved `appName` on provision errors and sets Fly secret `FIZOT_STAGING_RUN_ID` ASAP after `createApp`.
+- Workflow `always()` cleanup uses `FLY_STAGING_CLEANUP_MODE=run-scoped` and destroys **only** names in that manifest (after org + `fizot-cm-*` validation), then **re-queries Fly**; any tracked app still present is cleanup failure.
 - It never silently falls back to deleting every `fizot-cm-*` app.
 - Missing manifest → no-op (orphans rely on the 24h age job).
+- SE-I acceptance requires probe PASS, cleanup `ok`, and `verifiedAbsent: true`.
 
 ### Scheduled 24h orphan cleanup
 
 - Separate workflow; `FLY_STAGING_CLEANUP_MODE=age` with 24h max age.
-- Refuses `FLY_STAGING_MAX_AGE_MS=0` unless `FLY_STAGING_ALLOW_AGE_ZERO=1` (not set in CI).
+- Always refuses `FLY_STAGING_MAX_AGE_MS=0` (no escape hatch).
 - Shares the same concurrency group as roundtrip so it waits rather than racing.
 
 ### Concurrency

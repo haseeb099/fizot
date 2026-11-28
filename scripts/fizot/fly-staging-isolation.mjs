@@ -32,6 +32,7 @@ import {
   runIsolationCases,
 } from "../../server/fizot/sandbox/isolation-harness.ts";
 import {
+  appNameFromCreateFailureBody,
   createEmptyRunManifest,
   isolationAcceptanceOk,
   recordCreatedApp,
@@ -43,10 +44,12 @@ const ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const ARTIFACTS = path.join(ROOT, "artifacts", "fly-staging");
 mkdirSync(ARTIFACTS, { recursive: true });
 const MANIFEST_PATH = resolveRunManifestPath(process.env, ROOT);
+const WORKFLOW_RUN_ID = process.env.GITHUB_RUN_ID?.trim() || null;
 let runManifest = createEmptyRunManifest({
   flyOrg: resolveFlyOrg(),
   mode: "isolation",
-  workflowRunId: process.env.GITHUB_RUN_ID?.trim() || null,
+  workflowRunId: WORKFLOW_RUN_ID,
+  ownershipId: WORKFLOW_RUN_ID || `isolation-${Date.now().toString(36)}`,
 });
 writeRunManifestFile(MANIFEST_PATH, runManifest);
 
@@ -114,6 +117,14 @@ let workspaceId = "";
 let appName = "";
 let flyMachineId = "";
 let sessionCookie = "";
+
+function noteCreateFailure(body) {
+  const claimed = appNameFromCreateFailureBody(body);
+  if (claimed) {
+    persistCreatedApp(claimed);
+    trackedAppNames.add(claimed);
+  }
+}
 
 function cookieHeader(cookie = sessionCookie) {
   if (!cookie) throw new Error("session cookie missing; sign-in first");
@@ -280,10 +291,12 @@ try {
         plan: "home",
         ownerEmail: email,
         requestId: `iso-${label}-${Date.now().toString(36)}`,
+        stagingRunId: runManifest.ownershipId,
       }),
     });
     const body = await created.json().catch(() => ({}));
     if (!created.ok) {
+      noteCreateFailure(body);
       throw new Error(`create tenant ${label} failed: ${created.status} ${JSON.stringify(body)}`);
     }
     workspaceId = body.workspace.id;
@@ -428,12 +441,15 @@ try {
   report.ok = isolationAcceptanceOk({
     probeOverall: evidence.summary.overall,
     cleanupOutcome: cleanup.outcome,
+    cleanupVerified: cleanup.verifiedAbsent === true,
   });
   if (evidence.summary.overall !== "PASS") {
     throw new Error(`isolation overall=${evidence.summary.overall} (see isolation-evidence.json)`);
   }
-  if (cleanup.outcome !== "ok") {
-    throw new Error(`isolation cleanup ${cleanup.outcome}: ${cleanup.error ?? "remaining apps"}`);
+  if (cleanup.outcome !== "ok" || cleanup.verifiedAbsent !== true) {
+    throw new Error(
+      `isolation cleanup ${cleanup.outcome} verifiedAbsent=${cleanup.verifiedAbsent}: ${cleanup.error ?? "remaining apps"}`,
+    );
   }
 } finally {
   const forceDestroy = new Set(trackedAppNames);

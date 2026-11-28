@@ -5,6 +5,7 @@
  */
 
 import { FLY_STAGING_APP_PREFIX } from "../admin/fly.ts";
+import { verifyTrackedAppsAbsent } from "../admin/staging-safety.ts";
 import {
   fizotCloudRefusal,
   type FizotEgressDecideOptions,
@@ -85,6 +86,8 @@ export type IsolationEvidence = {
     attempted: boolean;
     destroyedAppNames: string[];
     remainingStagingApps: string[];
+    /** True only after a post-destroy Fly re-query shows tracked apps absent. */
+    verifiedAbsent: boolean;
     outcome: "ok" | "partial-failure" | "skipped" | "error";
     error: string | null;
   };
@@ -469,6 +472,8 @@ function redactObservation(obs: ProbeObservation): ProbeObservation {
 
 /**
  * Run cleanup for every registered app name; partial failure is recorded, not swallowed silently.
+ * Always re-lists apps after destroy; tracked names still present → not ok (even if destroyApp
+ * reported success).
  */
 export async function cleanupIsolationTenants(input: {
   appNames: ReadonlyArray<string>;
@@ -477,8 +482,8 @@ export async function cleanupIsolationTenants(input: {
 }): Promise<IsolationEvidence["cleanup"]> {
   const destroyed: string[] = [];
   const errors: string[] = [];
-  for (const name of input.appNames) {
-    if (!name) continue;
+  const tracked = input.appNames.filter(Boolean);
+  for (const name of tracked) {
     try {
       await input.destroyApp(name);
       destroyed.push(name);
@@ -486,35 +491,47 @@ export async function cleanupIsolationTenants(input: {
       errors.push(`${name}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  let remaining: string[] = [];
+  let listed: string[] = [];
   try {
-    remaining = await input.listStagingApps();
+    listed = await input.listStagingApps();
   } catch (error) {
     errors.push(`list: ${error instanceof Error ? error.message : String(error)}`);
     return {
       attempted: true,
       destroyedAppNames: destroyed,
       remainingStagingApps: [],
+      verifiedAbsent: false,
       outcome: "error",
       error: redactSecrets(errors.join("; ")),
     };
   }
-  if (errors.length > 0) {
+  const verification = verifyTrackedAppsAbsent({
+    trackedAppNames: tracked,
+    existingAppNames: listed,
+  });
+  const remaining = verification.remaining;
+  if (errors.length > 0 || !verification.ok) {
     const partial = destroyed.length > 0;
+    const parts = [
+      ...errors,
+      ...(verification.ok ? [] : [`still present after destroy: ${remaining.join(",")}`]),
+    ];
     return {
       attempted: true,
       destroyedAppNames: destroyed,
       remainingStagingApps: remaining,
+      verifiedAbsent: false,
       outcome: partial ? "partial-failure" : "error",
-      error: redactSecrets(errors.join("; ")),
+      error: redactSecrets(parts.join("; ")),
     };
   }
   return {
     attempted: true,
     destroyedAppNames: destroyed,
-    remainingStagingApps: remaining,
-    outcome: remaining.length === 0 ? "ok" : "partial-failure",
-    error: remaining.length === 0 ? null : `remaining staging apps: ${remaining.join(",")}`,
+    remainingStagingApps: [],
+    verifiedAbsent: true,
+    outcome: "ok",
+    error: null,
   };
 }
 

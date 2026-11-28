@@ -141,9 +141,24 @@ it("cleanup records partial failure when one destroy fails", async () => {
     listStagingApps: async () => ["fizot-cm-b"],
   });
   expect(cleanup.outcome).toBe("partial-failure");
+  expect(cleanup.verifiedAbsent).toBe(false);
   expect(cleanup.destroyedAppNames).toEqual(["fizot-cm-a"]);
   expect(cleanup.remainingStagingApps).toEqual(["fizot-cm-b"]);
   expect(cleanup.error).toMatch(/fizot-cm-b/);
+});
+
+it("cleanup fails verification when destroy reports success but app remains", async () => {
+  const cleanup = await cleanupIsolationTenants({
+    appNames: ["fizot-cm-a"],
+    destroyApp: async () => {
+      // pretend success
+    },
+    listStagingApps: async () => ["fizot-cm-a"],
+  });
+  expect(cleanup.outcome).toBe("partial-failure");
+  expect(cleanup.verifiedAbsent).toBe(false);
+  expect(cleanup.remainingStagingApps).toEqual(["fizot-cm-a"]);
+  expect(cleanup.error).toMatch(/still present/);
 });
 
 it("runs policy probes for the standard SE-I cases", async () => {
@@ -214,6 +229,7 @@ it("builds redacted machine-readable evidence", () => {
       attempted: true,
       destroyedAppNames: ["fizot-cm-a", "fizot-cm-b"],
       remainingStagingApps: [],
+      verifiedAbsent: true,
       outcome: "ok",
       error: null,
     },

@@ -22,11 +22,13 @@ export type StagingRunManifest = {
   schemaVersion: typeof STAGING_RUN_MANIFEST_SCHEMA;
   flyOrg: string;
   workflowRunId: string | null;
+  /** Run-specific ownership id mirrored to Fly secret FIZOT_STAGING_RUN_ID. */
+  ownershipId: string;
   mode: string;
   createdAt: string;
   updatedAt: string;
   imageApp: string;
-  /** Disposable Cloud-home apps created by this run (`fizot-cm-*` only). */
+  /** Disposable Cloud-home apps created (or claimed) by this run (`fizot-cm-*` only). */
   appNames: string[];
 };
 
@@ -69,16 +71,20 @@ export function createEmptyRunManifest(input: {
   flyOrg: string;
   mode: string;
   workflowRunId?: string | null;
+  ownershipId?: string;
   imageApp?: string;
   now?: () => string;
 }): StagingRunManifest {
   const org = input.flyOrg.trim();
   if (!org) throw new StagingSafetyError("run manifest requires flyOrg");
+  const ownershipId = (input.ownershipId ?? input.workflowRunId ?? `local-${Date.now()}`).trim();
+  if (!ownershipId) throw new StagingSafetyError("run manifest requires ownershipId");
   const now = (input.now ?? (() => new Date().toISOString()))();
   return {
     schemaVersion: STAGING_RUN_MANIFEST_SCHEMA,
     flyOrg: org,
     workflowRunId: input.workflowRunId ?? null,
+    ownershipId,
     mode: input.mode,
     createdAt: now,
     updatedAt: now,
@@ -125,15 +131,92 @@ export function parseRunManifest(raw: unknown): StagingRunManifest {
     assertDisposableStagingAppName(name);
     if (!appNames.includes(name)) appNames.push(name);
   }
+  const ownershipId = String(row.ownershipId ?? row.workflowRunId ?? "").trim();
+  if (!ownershipId) throw new StagingSafetyError("run manifest missing ownershipId");
   return {
     schemaVersion: STAGING_RUN_MANIFEST_SCHEMA,
     flyOrg,
     workflowRunId: row.workflowRunId == null ? null : String(row.workflowRunId),
+    ownershipId,
     mode: String(row.mode ?? "unknown"),
     createdAt: String(row.createdAt ?? ""),
     updatedAt: String(row.updatedAt ?? ""),
     imageApp,
     appNames,
+  };
+}
+
+/**
+ * Extract a disposable app name from a failed Admin create response / error body.
+ * Returns null when absent or not a staging Cloud-home name (never invents names).
+ */
+export function appNameFromCreateFailureBody(body: unknown): string | null {
+  if (!body || typeof body !== "object") return null;
+  const name = (body as { appName?: unknown }).appName;
+  if (typeof name !== "string") return null;
+  try {
+    assertDisposableStagingAppName(name);
+    return name;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * After destroy attempts, re-check Fly inventory. Any tracked app still present is failure
+ * (including when destroyApp returned without error but the app remains).
+ */
+export function verifyTrackedAppsAbsent(input: {
+  trackedAppNames: ReadonlyArray<string>;
+  existingAppNames: ReadonlyArray<string>;
+}): { ok: true; remaining: [] } | { ok: false; remaining: string[] } {
+  const existing = new Set(input.existingAppNames);
+  const remaining = input.trackedAppNames.filter((name) => existing.has(name));
+  if (remaining.length === 0) return { ok: true, remaining: [] };
+  return { ok: false, remaining };
+}
+
+export type RunScopedCleanupResult = {
+  destroyed: string[];
+  skippedMissing: string[];
+  remaining: string[];
+  verifiedAbsent: boolean;
+  outcome: "ok" | "error";
+  error: string | null;
+};
+
+/** Combine destroy attempts with a post-destroy Fly re-query into a single cleanup outcome. */
+export function finalizeRunScopedCleanup(input: {
+  trackedAppNames: ReadonlyArray<string>;
+  destroyedReported: ReadonlyArray<string>;
+  destroyErrors: ReadonlyArray<string>;
+  existingAppNamesAfter: ReadonlyArray<string>;
+}): RunScopedCleanupResult {
+  const verification = verifyTrackedAppsAbsent({
+    trackedAppNames: input.trackedAppNames,
+    existingAppNames: input.existingAppNamesAfter,
+  });
+  if (input.destroyErrors.length > 0 || !verification.ok) {
+    const parts = [
+      ...input.destroyErrors,
+      ...(verification.ok ? [] : [`still present after destroy: ${verification.remaining.join(",")}`]),
+    ];
+    return {
+      destroyed: [...input.destroyedReported],
+      skippedMissing: input.trackedAppNames.filter((n) => !input.existingAppNamesAfter.includes(n) && !input.destroyedReported.includes(n)),
+      remaining: verification.remaining,
+      verifiedAbsent: false,
+      outcome: "error",
+      error: parts.join("; ") || "cleanup verification failed",
+    };
+  }
+  return {
+    destroyed: [...input.destroyedReported],
+    skippedMissing: input.trackedAppNames.filter((n) => !input.destroyedReported.includes(n)),
+    remaining: [],
+    verifiedAbsent: true,
+    outcome: "ok",
+    error: null,
   };
 }
 
@@ -255,17 +338,17 @@ export function evaluateStagingPreflight(input: {
 /**
  * Age-based orphan cleanup must never use maxAgeMs=0 (that deleted every fizot-cm-*).
  * Run-scoped cleanup is the only path that may destroy by explicit manifest.
+ * There is no escape hatch for age-zero.
  */
 export function assertAgeCleanupSafe(input: {
   mode: StagingCleanupMode;
   maxAgeMs: number;
-  allowAgeZero?: boolean;
 }): void {
   if (input.mode === "run-scoped") return;
   if (input.mode !== "age") {
     throw new StagingSafetyError(`unknown cleanup mode ${String(input.mode)}`);
   }
-  if (input.maxAgeMs === 0 && !input.allowAgeZero) {
+  if (input.maxAgeMs === 0) {
     throw new StagingSafetyError(
       "age cleanup refuses FLY_STAGING_MAX_AGE_MS=0; use FLY_STAGING_CLEANUP_MODE=run-scoped with a run manifest",
     );
@@ -300,12 +383,18 @@ export function stagingConcurrencyGroup(flyOrg: string): string {
 }
 
 /**
- * Overall isolation acceptance: probes PASS and cleanup ok.
- * Failed or missing cleanup cannot be reported as acceptance success.
+ * Overall isolation acceptance: probes PASS, cleanup ok, and post-destroy verification.
+ * Failed / unverified cleanup cannot be reported as acceptance success.
  */
 export function isolationAcceptanceOk(input: {
   probeOverall: "PASS" | "FAIL" | "INCONCLUSIVE" | "NOT_RUN";
   cleanupOutcome: "ok" | "partial-failure" | "skipped" | "error" | string;
+  /** Must be true after Fly re-query shows tracked apps absent. */
+  cleanupVerified: boolean;
 }): boolean {
-  return input.probeOverall === "PASS" && input.cleanupOutcome === "ok";
+  return (
+    input.probeOverall === "PASS" &&
+    input.cleanupOutcome === "ok" &&
+    input.cleanupVerified === true
+  );
 }

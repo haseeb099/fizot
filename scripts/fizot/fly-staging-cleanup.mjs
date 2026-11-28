@@ -4,9 +4,10 @@
  *
  * Modes (FLY_STAGING_CLEANUP_MODE):
  * - age (default): destroy fizot-cm-* older than FLY_STAGING_MAX_AGE_MS (default 24h).
- *   Refuses MAX_AGE_MS=0 — that used to wipe every fizot-cm-* in the org.
+ *   Always refuses MAX_AGE_MS=0 — that used to wipe every fizot-cm-* in the org.
  * - run-scoped: destroy only apps listed in the run manifest for this workflow run.
- *   Never expands to all fizot-cm-*. Missing manifest with no apps → no-op success.
+ *   Re-queries Fly after destroy; any tracked app still present is failure.
+ *   Never expands to all fizot-cm-*. Missing manifest → no-op success.
  *
  * Never logs the Fly token.
  */
@@ -20,6 +21,7 @@ import {
 } from "../../server/fizot/admin/index.ts";
 import {
   assertAgeCleanupSafe,
+  finalizeRunScopedCleanup,
   readRunManifestFile,
   resolveCleanupMode,
   resolveRunManifestPath,
@@ -50,11 +52,7 @@ if (!org) {
 }
 
 try {
-  assertAgeCleanupSafe({
-    mode,
-    maxAgeMs,
-    allowAgeZero: process.env.FLY_STAGING_ALLOW_AGE_ZERO === "1",
-  });
+  assertAgeCleanupSafe({ mode, maxAgeMs });
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
   process.exit(2);
@@ -96,6 +94,7 @@ if (mode === "run-scoped") {
         manifestPath,
         note: "no run manifest; nothing to destroy (orphans rely on age cleanup)",
         destroyed: [],
+        verifiedAbsent: true,
         remainingCount: stagingNames.length,
       }));
       process.exit(0);
@@ -119,6 +118,7 @@ if (mode === "run-scoped") {
   console.log(JSON.stringify({
     runScoped: true,
     manifestPath,
+    ownershipId: manifest.ownershipId,
     destroy: selected.destroy,
     skippedMissing: selected.skippedMissing,
     refused: selected.refused,
@@ -139,16 +139,33 @@ if (mode === "run-scoped") {
     }
   }
 
-  const remainingTracked = selected.destroy.filter((name) => !destroyed.includes(name));
+  let afterApps;
+  try {
+    afterApps = await fly.listApps(org);
+  } catch (error) {
+    console.error(`post-destroy listApps failed: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+  }
+
+  const finalized = finalizeRunScopedCleanup({
+    trackedAppNames: manifest.appNames,
+    destroyedReported: destroyed,
+    destroyErrors: errors,
+    existingAppNamesAfter: afterApps.map((a) => a.name),
+  });
+
   console.log(JSON.stringify({
-    destroyed,
-    count: destroyed.length,
-    remainingTracked,
-    remainingTrackedCount: remainingTracked.length,
-    errors,
+    destroyed: finalized.destroyed,
+    count: finalized.destroyed.length,
+    remaining: finalized.remaining,
+    remainingCount: finalized.remaining.length,
+    verifiedAbsent: finalized.verifiedAbsent,
+    outcome: finalized.outcome,
+    errors: finalized.error ? [finalized.error] : [],
   }));
-  if (errors.length > 0 || remainingTracked.length > 0) {
-    console.error(`run-scoped cleanup failed: ${errors.join("; ") || remainingTracked.join(", ")}`);
+
+  if (finalized.outcome !== "ok" || !finalized.verifiedAbsent) {
+    console.error(`run-scoped cleanup failed: ${finalized.error ?? "verification failed"}`);
     process.exit(1);
   }
   process.exit(0);
